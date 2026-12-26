@@ -19,6 +19,7 @@ from typing import cast
 import websockets
 from loguru import logger
 from pydantic import BaseModel, Field
+from websockets.asyncio.server import ServerConnection
 from websockets.asyncio.server import serve as websocket_serve
 from websockets.protocol import State
 from websockets.typing import Origin
@@ -27,14 +28,13 @@ from pipecat.audio.utils import pcm_to_wav
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputTransportMessageFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
-    OutputTransportMessageFrame,
-    OutputTransportMessageUrgentFrame,
     StartFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -93,12 +93,7 @@ class SingleClientWebsocketServerParams(TransportParams):
     serializer: FrameSerializer | None = None
     session_timeout: int | None = None
     allowed_origins: list[str] = Field(default_factory=default_allowed_origins)
-    adoption_gate: (
-        Callable[  # pyright: ignore[reportAttributeAccessIssue]
-            [websockets.WebSocketServerProtocol, str | bytes], Awaitable[bool]  # pyright: ignore[reportAttributeAccessIssue]
-        ]
-        | None
-    ) = None
+    adoption_gate: Callable[[ServerConnection, str | bytes], Awaitable[bool]] | None = None
     pending_timeout: float | None = Field(default=30.0, ge=0.0)
 
 
@@ -113,15 +108,15 @@ class SingleClientWebsocketServerCallbacks(BaseModel):
     """
 
     on_client_connected: Callable[
-        [websockets.WebSocketServerProtocol],  # pyright: ignore[reportAttributeAccessIssue]
+        [ServerConnection],
         Awaitable[None],
     ]
     on_client_disconnected: Callable[
-        [websockets.WebSocketServerProtocol],  # pyright: ignore[reportAttributeAccessIssue]
+        [ServerConnection],
         Awaitable[None],
     ]
     on_session_timeout: Callable[
-        [websockets.WebSocketServerProtocol],  # pyright: ignore[reportAttributeAccessIssue]
+        [ServerConnection],
         Awaitable[None],
     ]
     on_websocket_ready: Callable[[], Awaitable[None]]
@@ -161,16 +156,16 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
         self._params = params
         self._callbacks = callbacks
 
-        self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
+        self._websocket: ServerConnection | None = None
 
         # Connections waiting to be adopted (only used when an adoption gate
         # is configured). A pending socket is not the active client: it gets
         # no events, no output, and no session monitor.
-        self._pending_websockets: set[websockets.WebSocketServerProtocol] = set()  # pyright: ignore[reportAttributeAccessIssue]
+        self._pending_websockets: set[ServerConnection] = set()
 
         # Per-pending expiry timers (gate mode with a pending timeout).
         # Cancelled when their owner is adopted or exits.
-        self._pending_timeout_tasks: dict[websockets.WebSocketServerProtocol, asyncio.Task] = {}  # pyright: ignore[reportAttributeAccessIssue]
+        self._pending_timeout_tasks: dict[ServerConnection, asyncio.Task] = {}
 
         self._server_task = None
 
@@ -178,7 +173,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
         # per-connection: created at adoption, cancelled when its owner
         # disconnects or is displaced, and re-armed for the next client.
         self._monitor_task = None
-        self._monitor_owner: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
+        self._monitor_owner: ServerConnection | None = None
 
         self._stop_server_event = asyncio.Event()
 
@@ -298,33 +293,31 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
 
     async def _process_message(
         self,
-        websocket: websockets.WebSocketServerProtocol,  # pyright: ignore[reportAttributeAccessIssue]
+        websocket: ServerConnection,
         message: str | bytes,
     ):
-        """Deserialize one incoming message and push the resulting frame.
+        """Deserialize one incoming message and push the resulting frame(s).
 
-        A frame whose socket was displaced while deserializing is dropped:
-        it belongs to the previous client's session, not the successor's.
+        Frames whose socket was displaced while deserializing are dropped:
+        they belong to the previous client's session, not the successor's.
         """
         if not self._params.serializer:
             return
 
-        frame = await self._params.serializer.deserialize(message)
+        frames = await self._params.serializer.deserialize(message)
 
         if self._websocket is not websocket:
             return
 
-        if not frame:
-            return
+        for frame in frames:
+            if isinstance(frame, InputAudioRawFrame):
+                await self.push_audio_frame(frame)
+            elif isinstance(frame, InputTransportMessageFrame):
+                await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
+            else:
+                await self.push_frame(frame)
 
-        if isinstance(frame, InputAudioRawFrame):
-            await self.push_audio_frame(frame)
-        elif isinstance(frame, InputTransportMessageFrame):
-            await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
-        else:
-            await self.push_frame(frame)
-
-    async def _disconnect_current(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+    async def _disconnect_current(self, websocket: ServerConnection):
         """Tear down `websocket` if it is still the active client.
 
         The reference is cleared synchronously, before any await, so a
@@ -346,7 +339,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
         await self._callbacks.on_client_disconnected(websocket)
         await self._cancel_monitor_for(websocket)
 
-    async def _finish_client(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+    async def _finish_client(self, websocket: ServerConnection):
         """Run the identity-safe handler tail for `websocket`.
 
         Clears the active reference and fires disconnected only if this
@@ -362,7 +355,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
 
     async def _expire_pending(
         self,
-        websocket: websockets.WebSocketServerProtocol,  # pyright: ignore[reportAttributeAccessIssue]
+        websocket: ServerConnection,
         timeout: float,
     ):
         """Close a pending socket that never passed the adoption gate."""
@@ -378,7 +371,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
         )
         self.create_task(websocket.close(), name="close_expired_pending_client")
 
-    async def _client_handler(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+    async def _client_handler(self, websocket: ServerConnection):
         """Handle individual client connections and message processing."""
         logger.info(f"New client connection from {websocket.remote_address}")
 
@@ -425,7 +418,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
         finally:
             await self._finish_client(websocket)
 
-    async def _client_handler_gated(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+    async def _client_handler_gated(self, websocket: ServerConnection):
         """Handle a connection under an adoption gate.
 
         The socket stays pending — no events, no output switch, no monitor —
@@ -529,7 +522,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
             # Identity-safe teardown (no-op if displaced or never adopted).
             await self._finish_client(websocket)
 
-    async def _start_monitor(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+    async def _start_monitor(self, websocket: ServerConnection):
         """Arm the session-timeout monitor for an adopted client.
 
         Replaces any monitor left over from a previous client, so every
@@ -555,7 +548,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
             name="monitor_websocket",
         )
 
-    async def _cancel_monitor_for(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+    async def _cancel_monitor_for(self, websocket: ServerConnection):
         """Cancel the monitor only if it belongs to `websocket`."""
         if self._monitor_task is None or self._monitor_owner is not websocket:
             return
@@ -566,7 +559,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
 
     async def _monitor_websocket(
         self,
-        websocket: websockets.WebSocketServerProtocol,  # pyright: ignore[reportAttributeAccessIssue]
+        websocket: ServerConnection,
         session_timeout: int,
     ):
         """Monitor WebSocket connection for session timeout."""
@@ -611,7 +604,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         self._transport = transport
         self._params = params
 
-        self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
+        self._websocket: ServerConnection | None = None
 
         # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
@@ -623,7 +616,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
     async def set_client_connection(
         self,
-        websocket: websockets.WebSocketServerProtocol | None,  # pyright: ignore[reportAttributeAccessIssue]
+        websocket: ServerConnection | None,
     ):
         """Set the active client WebSocket connection.
 
@@ -717,18 +710,11 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             await self._send_frame(frame)
             self._next_send_time = 0
 
-    async def _send_message(
-        self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
-    ):
-        """Send a transport message frame to the client.
-
-        Args:
-            frame: The transport message frame to send.
-        """
-        await self._send_frame(frame)
-
     async def write_frame(self, frame: Frame) -> bool:
-        """Write audio frames and transport messages to the WebSocket client.
+        """Write a frame to the WebSocket client through the serializer.
+
+        Audio is paced as if played by an audio device; any other frame is
+        handed to the serializer as it arrives.
 
         Args:
             frame: The frame to write.
@@ -736,12 +722,10 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         Returns:
             Whether the transport took the frame.
         """
-        written = False
         if isinstance(frame, OutputAudioRawFrame):
             written = await self._write_audio_frame(frame)
-        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
-            await self._send_message(frame)
-            written = True
+        else:
+            written = await self._send_frame(frame)
         return written
 
     async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
@@ -789,9 +773,9 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            payload = await self._params.serializer.serialize(frame)
-            if payload and self._websocket:
-                await self._websocket.send(payload)
+            for payload in await self._params.serializer.serialize(frame):
+                if self._websocket:
+                    await self._websocket.send(payload)
         except websockets.ConnectionClosed:
             # The client went away mid-send (a normal race on disconnect, e.g.
             # while still streaming TTS audio). Not an error.
@@ -805,6 +789,8 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
     async def _write_audio_sleep(self):
         """Simulate audio device timing by sleeping between audio chunks."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)
@@ -942,16 +928,20 @@ class SingleClientWebsocketServerTransport(BaseTransport):
     async def _on_client_disconnected(self, websocket):
         """Handle client disconnection events.
 
-        Identity-safe: the output connection is cleared (and the event
-        fired) only when the output still holds this socket. A stale
-        disconnect arriving after a successor was adopted must not clear
-        the successor's connection or fire a spurious event. Subclasses
-        that override :meth:`_emit_client_disconnected` keep their
-        suppression semantics for current sockets; stale sockets never
-        reach it.
+        Identity-safe: the output connection is cleared (and the disconnect
+        reset and event emitted) only when the output still holds this
+        socket. A stale disconnect arriving after a successor was adopted
+        must not reset RTVI state, clear the successor's connection, or fire
+        a spurious event. Subclasses that override
+        :meth:`_emit_client_disconnected` keep their suppression semantics
+        for current sockets; stale sockets never reach it.
         """
         if self._output:
             if self._output._websocket is websocket:
+                # Before anything that awaits, so the reset reaches RTVIProcessor ahead
+                # of a replacement client's messages.
+                if self._input:
+                    await self._input.broadcast_frame(ClientDisconnectedFrame)
                 await self._output.set_client_connection(None)
                 await self._emit_client_disconnected(websocket)
             else:
